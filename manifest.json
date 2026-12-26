@@ -2,17 +2,24 @@
   "name": "AudioContext Suspender",
   "description": "Suspending AudioContext instances automatically",
   "manifest_version": 2,
-  "version": "1.4",
-  "content_scripts": [{
-    "matches": ["<all_urls>"],
-    "js": ["content-script.js"],
-    "run_at": "document_start",
-    "world" : "MAIN"
-  }],
+  "version": "1.5",
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "content-script.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": true
+    }
+  ],
   "browser_specific_settings": {
     "gecko": {
-      "id": "audiocontextsuspender@h43z"
+      "id": "audiocontextsuspender@h43z",
+      "strict_min_version": "128.0"
     }
-  },
-  "permissions": ["activeTab"]
+  }
 }

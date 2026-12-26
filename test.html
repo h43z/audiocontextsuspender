@@ -1,0 +1,428 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>AudioContext Suspender tests</title>
+<style>
+  body { font: 15px/1.5 system-ui, sans-serif; max-width: 52rem; margin: 2rem auto; padding: 0 1rem }
+  table { border-collapse: collapse; width: 100% }
+  td { border-top: 1px solid #8884; padding: .3rem .5rem; vertical-align: top }
+  td:first-child { width: 5rem; font-weight: bold }
+  .PASS { color: #178a3a } .FAIL { color: #d22 } .SKIP, .running { color: #888 }
+</style>
+
+<!--
+  Works with the extension installed, or without it: then the local
+  content-script.js is loaded instead.
+
+  To test the installed extension, serve this folder and open it over http.
+  Firefox did not run the extension on file:// pages when this was written.
+    python3 -m http.server     (Linux, macOS)
+    py -m http.server          (Windows)
+    http://localhost:8000/test.html
+
+  ?auto    start the tests without a click (needs autoplay to be allowed)
+  ?native  don't load content-script.js, to see how a plain browser behaves
+-->
+<script>
+  const params = new URLSearchParams(location.search)
+  const isNative = f => /\[native code\]/.test(Function.prototype.toString.call(f))
+  const isPatched = () => !isNative(AudioScheduledSourceNode.prototype.start)
+
+  // Inside the iframe test: only report whether the extension got here
+  if (params.has('frame')) {
+    parent.postMessage({ framePatched: isPatched() }, '*')
+    window.stop()
+  }
+
+  let mode = 'extension'
+  if (!isPatched()) {
+    if (!isNative(AudioContext.prototype.createBufferSource)) mode = 'old'
+    else if (params.has('native')) mode = 'native'
+    else {
+      mode = 'local'
+      document.write('<script src="content-script.js"><\/script>')
+    }
+  }
+</script>
+
+<h1>AudioContext Suspender tests</h1>
+<p id="mode"></p>
+
+<h2>Automatic</h2>
+<p>Takes about 40 seconds and is silent. Keep this tab in the foreground, because browsers slow down timers in background tabs.</p>
+<p><button id="run">Run tests</button> <strong id="summary"></strong></p>
+<table id="results"></table>
+
+<h2>Manual</h2>
+<p>
+  <button id="create">create context</button>
+  <button id="play" disabled>play tone</button>
+  State: <strong id="state">no context</strong>
+</p>
+<p>Plays a quiet 3 second tone. The context should suspend about 5 seconds after it is created or the tone ends, and playing should wake it again. To see whether the audio device is really released, close everything else that plays sound and check:</p>
+<ul>
+  <li><strong>Linux:</strong> run <code>pactl list sinks short</code>. The sink should go from <code>RUNNING</code> to <code>IDLE</code>, and then to <code>SUSPENDED</code> a few seconds later.</li>
+  <li><strong>Windows:</strong> run <code>powercfg /requests</code> in a terminal opened with <em>Run as administrator</em>. While the context is running, <code>SYSTEM</code> should list an audio driver with “An audio stream is currently in use”. Once it is suspended, that entry should disappear.</li>
+</ul>
+
+<script>
+const $ = id => document.getElementById(id)
+
+$('mode').textContent = {
+  extension: 'Testing the installed extension.',
+  local: 'Extension not detected. Testing the local content-script.js.',
+  native: 'Testing the plain browser. The suspend tests should fail.',
+  old: 'An old version of the extension is active. Expect failures.'
+}[mode]
+if (mode === 'local' && !isPatched())
+  $('mode').textContent = 'Nothing is patched: content-script.js did not load, or disableAudioContextSuspender is set in localStorage.'
+
+// ---------------------------------------------------------------- helpers
+
+const IDLE_MS = 5000 // same as in content-script.js
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+const contexts = []
+
+class Skip extends Error {}
+
+const assert = (condition, message) => {
+  if (!condition) throw new Error(message)
+}
+
+const newContext = (...args) => {
+  const ctx = new AudioContext(...args)
+  contexts.push(ctx)
+  return ctx
+}
+
+const waitFor = async (condition, ms, message) => {
+  const end = performance.now() + ms
+  while (!condition()) {
+    assert(performance.now() < end, message())
+    await sleep(50)
+  }
+}
+
+const running = ctx => waitFor(() => ctx.state === 'running', 8000, () => `context is ${ctx.state}, expected running`)
+const suspends = (ctx, ms = IDLE_MS + 2500) =>
+  waitFor(() => ctx.state === 'suspended', ms, () => `context is ${ctx.state}, expected suspended`)
+
+// A new context that has started and was then auto-suspended. New contexts also
+// report 'suspended' until they have started, so wait for 'running' first.
+const suspendedContext = async () => {
+  const ctx = newContext()
+  await running(ctx)
+  await suspends(ctx)
+  return ctx
+}
+
+// Must not leave the running state, not even briefly
+const staysRunning = async (ctx, ms = IDLE_MS + 2000) => {
+  await running(ctx)
+  const end = performance.now() + ms
+  while (performance.now() < end) {
+    assert(ctx.state === 'running', `context became ${ctx.state}`)
+    await sleep(50)
+  }
+}
+
+// Connect through a muted gain node, to keep the tests silent
+const mute = node => {
+  const gain = node.context.createGain()
+  gain.gain.value = 0
+  node.connect(gain).connect(node.context.destination)
+  return node
+}
+
+// Not all zeros: Firefox ignores start()'s duration for a completely empty buffer
+const makeBuffer = (ctx, seconds) => {
+  const buffer = ctx.createBuffer(1, ctx.sampleRate * seconds, ctx.sampleRate)
+  buffer.getChannelData(0).fill(0.1)
+  return buffer
+}
+
+const bufferSource = (ctx, seconds) => {
+  const source = ctx.createBufferSource()
+  source.buffer = makeBuffer(ctx, seconds)
+  return mute(source)
+}
+
+const ended = node => new Promise(resolve => node.addEventListener('ended', resolve, { once: true }))
+
+// ------------------------------------------------------------------ tests
+
+const tests = {
+  // The wrapper must look like the real AudioContext
+  'constructor options are kept': () => {
+    assert(newContext({ sampleRate: 22050 }).sampleRate === 22050, 'sampleRate was ignored')
+  },
+  'instanceof and ctx.constructor work': () => {
+    const ctx = newContext()
+    assert(ctx instanceof AudioContext, 'instanceof is false')
+    assert(ctx.constructor === AudioContext, 'constructor differs')
+  },
+  'AudioContext can be subclassed': () => {
+    class Custom extends AudioContext { hello() { return 'hi' } }
+    const ctx = new Custom()
+    contexts.push(ctx)
+    assert(ctx instanceof Custom && ctx.hello() === 'hi', 'subclass was lost')
+  },
+
+  // Suspending
+  'unused context is suspended': async () => {
+    await suspendedContext()
+  },
+  'long sound is not cut off, then suspended': async () => {
+    const ctx = newContext()
+    const source = bufferSource(ctx, 8)
+    const end = ended(source)
+    source.start()
+    await staysRunning(ctx, 7000)
+    await end
+    await suspends(ctx)
+  },
+  'waits for the last of several sounds': async () => {
+    const ctx = newContext()
+    bufferSource(ctx, 0.5).start()
+    bufferSource(ctx, 8).start()
+    await staysRunning(ctx)
+  },
+  'sound scheduled for later keeps it running': async () => {
+    const ctx = newContext()
+    bufferSource(ctx, 0.5).start(ctx.currentTime + 8)
+    await staysRunning(ctx)
+  },
+  'looping sound keeps it running': async () => {
+    const ctx = newContext()
+    const source = bufferSource(ctx, 0.5)
+    source.loop = true
+    source.start()
+    await staysRunning(ctx)
+  },
+  'oscillator keeps it running, suspended after stop()': async () => {
+    const ctx = newContext()
+    const oscillator = mute(ctx.createOscillator())
+    oscillator.start()
+    await staysRunning(ctx)
+    oscillator.stop()
+    await suspends(ctx)
+  },
+  'ConstantSourceNode keeps it running': async () => {
+    const ctx = newContext()
+    mute(ctx.createConstantSource()).start()
+    await staysRunning(ctx)
+  },
+  'new AudioBufferSourceNode() keeps it running': async () => {
+    const ctx = newContext()
+    mute(new AudioBufferSourceNode(ctx, { buffer: makeBuffer(ctx, 8) })).start()
+    await staysRunning(ctx)
+  },
+
+  // Resuming
+  'start() wakes it, and it is suspended again': async () => {
+    const ctx = await suspendedContext()
+    const source = bufferSource(ctx, 0.3)
+    const end = ended(source)
+    source.start()
+    await running(ctx)
+    await end
+    await suspends(ctx)
+  },
+  'start() then stop() works while suspended': async () => {
+    const ctx = await suspendedContext()
+    const source = bufferSource(ctx, 2)
+    let done = false
+    ended(source).then(() => done = true)
+    source.start()
+    source.stop(ctx.currentTime + 0.2)
+    await waitFor(() => done, 3000, () => 'sound never ended')
+  },
+  'when, offset and duration are kept while suspended': async () => {
+    const ctx = await suspendedContext()
+    const source = bufferSource(ctx, 4)
+    const end = ended(source)
+    const t = ctx.currentTime
+    source.start(t + 1, 0.5, 0.5) // so it should end at t + 1.5
+    await end
+    const took = ctx.currentTime - t
+    assert(took > 1.4 && took < 2.5, `ended after ${took.toFixed(2)} s, expected about 1.5 s`)
+  },
+  'second start() still throws': () => {
+    const source = bufferSource(newContext(), 0.1)
+    source.start()
+    let error
+    try { source.start() } catch (e) { error = e }
+    assert(error?.name === 'InvalidStateError', 'no InvalidStateError')
+  },
+
+  // The page's own choices win
+  "page's suspend() is not undone by start()": async () => {
+    const ctx = newContext()
+    await running(ctx)
+    await ctx.suspend()
+    bufferSource(ctx, 0.5).start()
+    await sleep(1000)
+    assert(ctx.state === 'suspended', `context is ${ctx.state}`)
+  },
+  "page's resume() works, and it is suspended again": async () => {
+    const ctx = await suspendedContext()
+    await ctx.resume()
+    assert(ctx.state === 'running', `context is ${ctx.state}`)
+    await suspends(ctx)
+  },
+
+  // Sources without start(): these contexts must be left alone
+  'media element keeps it running': async () => {
+    const ctx = newContext()
+    mute(ctx.createMediaElementSource(new Audio()))
+    await staysRunning(ctx)
+  },
+  'media stream keeps it running': async () => {
+    const ctx = newContext()
+    // Stands in for a microphone, without a permission prompt
+    mute(ctx.createMediaStreamSource(ctx.createMediaStreamDestination().stream))
+    await staysRunning(ctx)
+  },
+  'ScriptProcessorNode keeps it running': async () => {
+    const ctx = newContext()
+    if (!ctx.createScriptProcessor) throw new Skip('not supported')
+    mute(ctx.createScriptProcessor(1024, 1, 1))
+    await staysRunning(ctx)
+  },
+  'AudioWorkletNode keeps it running': async () => {
+    const ctx = newContext()
+    if (!ctx.audioWorklet) throw new Skip('needs https, localhost or file://')
+    const code = `registerProcessor('noop', class extends AudioWorkletProcessor { process() { return true } })`
+    const url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }))
+    try {
+      await ctx.audioWorklet.addModule(url)
+    } catch (e) {
+      throw new Skip(`worklet did not load: ${e.message}`)
+    }
+    mute(new AudioWorkletNode(ctx, 'noop'))
+    await staysRunning(ctx)
+  },
+  'connecting a media element wakes a suspended context': async () => {
+    const ctx = await suspendedContext()
+    mute(ctx.createMediaElementSource(new Audio()))
+    await running(ctx)
+  },
+
+  // Everything else
+  'closing a context causes no errors': async () => {
+    const errors = []
+    const onError = e => errors.push(e.reason)
+    addEventListener('unhandledrejection', onError)
+    const ctx = new AudioContext()
+    await running(ctx)
+    await ctx.close()
+    await sleep(IDLE_MS + 1000)
+    removeEventListener('unhandledrejection', onError)
+    assert(!errors.length, `unhandled rejection: ${errors[0]}`)
+  },
+  'OfflineAudioContext still renders': async () => {
+    const ctx = new OfflineAudioContext(1, 4410, 44100)
+    const source = ctx.createConstantSource()
+    source.connect(ctx.destination)
+    source.start()
+    const result = await ctx.startRendering()
+    assert(result.getChannelData(0)[1000] === 1, 'output is wrong')
+  },
+  'extension also runs in iframes': async () => {
+    if (mode !== 'extension') throw new Skip('needs the installed extension')
+    const frame = document.createElement('iframe')
+    frame.hidden = true
+    let patched
+    addEventListener('message', e => {
+      if (e.source === frame.contentWindow) patched = e.data.framePatched
+    })
+    frame.src = location.pathname + '?frame'
+    document.body.append(frame)
+    await waitFor(() => patched !== undefined, 5000, () => 'iframe did not answer')
+    frame.remove()
+    assert(patched, 'iframe is not patched')
+  }
+}
+
+// ----------------------------------------------------------------- runner
+
+// Several tests run at a time, each with its own context. Not all at once: too
+// many contexts starting together are slow to start and upset the timing.
+const CONCURRENT = 8
+const TEST_TIMEOUT = 30000
+
+const withTimeout = promise => Promise.race([
+  promise,
+  sleep(TEST_TIMEOUT).then(() => { throw new Error('timed out, probably a sound that never ended') })
+])
+
+const run = async () => {
+  $('run').disabled = true
+  $('results').textContent = ''
+  $('summary').textContent = 'Running…'
+
+  const results = []
+  const runTest = async ([name, test]) => {
+    const row = $('results').insertRow()
+    const status = row.insertCell()
+    const text = row.insertCell()
+    const show = (result, detail) => {
+      status.textContent = status.className = result
+      text.textContent = detail ? `${name}: ${detail}` : name
+      return { name, result, detail }
+    }
+    show('running')
+    try {
+      await withTimeout((async () => test())())
+      return show('PASS')
+    } catch (e) {
+      return show(e instanceof Skip ? 'SKIP' : 'FAIL', e.message)
+    }
+  }
+
+  const queue = Object.entries(tests)
+  await Promise.all(Array.from({ length: CONCURRENT }, async () => {
+    while (queue.length) results.push(await runTest(queue.shift()))
+  }))
+
+  for (const ctx of contexts.splice(0))
+    if (ctx.state !== 'closed') ctx.close()
+
+  const count = result => results.filter(r => r.result === result).length
+  $('summary').textContent = `${count('PASS')} passed, ${count('FAIL')} failed, ${count('SKIP')} skipped`
+  $('run').disabled = false
+  window.testResults = { mode, results }
+}
+
+$('run').onclick = run
+if (params.has('auto')) run()
+
+// ----------------------------------------------------------------- manual
+
+let audioCtx = null
+let buffer = null
+
+$('create').onclick = () => {
+  audioCtx = new AudioContext()
+  audioCtx.onstatechange = () => $('state').textContent = audioCtx.state
+  $('state').textContent = audioCtx.state
+
+  // 3 seconds of a quiet 440 Hz sine, faded at both ends to avoid clicks
+  const rate = audioCtx.sampleRate
+  buffer = audioCtx.createBuffer(1, rate * 3, rate)
+  const data = buffer.getChannelData(0)
+  for (let i = 0; i < data.length; i++) {
+    const fade = Math.min(1, i / (rate * 0.05), (data.length - i) / (rate * 0.05))
+    data[i] = 0.2 * fade * Math.sin(2 * Math.PI * 440 * i / rate)
+  }
+
+  $('create').disabled = true
+  $('play').disabled = false
+}
+
+$('play').onclick = () => {
+  const source = audioCtx.createBufferSource()
+  source.buffer = buffer
+  source.connect(audioCtx.destination)
+  source.start()
+}
+</script>
