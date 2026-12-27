@@ -24,6 +24,8 @@ The content script wraps the Web Audio API before the page can use it:
 
 If the page suspends a context itself, the extension doesn't resume it.
 
+While a video or audio element is playing with its sound on, nothing is suspended. The element keeps the audio device open anyway.
+
 What it does is logged to the page's console:
 
 ```
@@ -36,6 +38,7 @@ What it does is logged to the page's console:
 ## Limitations
 
 - Contexts that use media elements, media streams (such as a microphone), worklets or script processors are never suspended, because the extension can't tell when they are idle.
+- A video playing in another frame or tab isn't noticed, so contexts are still suspended meanwhile.
 - Silent sounds, such as a muted loop, count as playing.
 - An echo or reverb that lasts more than five seconds after its sound has ended is cut off.
 - A context's clock stops while it is suspended. A page that waits for the clock before starting a sound may stay silent.
