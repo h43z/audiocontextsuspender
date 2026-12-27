@@ -5,7 +5,8 @@
 // contexts by itself, so this script does:
 //
 //   1. Count the sources that are playing in each context.
-//   2. When none have played for IDLE_MS, suspend the context.
+//   2. When none have played for IDLE_MS, suspend the context, unless a video or
+//      audio element is playing.
 //   3. When the page starts a new source, resume it.
 //
 // Runs in the page's own JS world ("world": "MAIN") at document_start, so the
@@ -48,12 +49,37 @@
   // Weak, so tracking doesn't keep discarded contexts alive.
   const states = new WeakMap()
 
+  // Elements the page has called play() on. Finds those outside the document,
+  // such as new Audio(), or inside a shadow root.
+  const played = new Set()
+
+  // Is a video or audio element playing with its sound on? It keeps the audio
+  // device open anyway, so suspending would save nothing. It can do harm: if the
+  // page resumes its context each time, the audio stream is reopened every few
+  // seconds, which interrupts the element's sound with some audio drivers.
+  const isMediaPlaying = () => {
+    for (const media of played) if (media.paused) played.delete(media)
+    return [...played, ...document.querySelectorAll('video, audio')]
+      .some(media => !media.paused && !media.muted && media.volume > 0)
+  }
+
+  const play = HTMLMediaElement.prototype.play
+  HTMLMediaElement.prototype.play = function () {
+    const result = play.call(this)
+    // Drop the ones that have stopped, so they can be garbage collected
+    for (const media of played) if (media.paused) played.delete(media)
+    played.add(this)
+    return result
+  }
+
   // (Re)start the idle countdown, unless something is still playing
   const arm = (ctx, s) => {
     clearTimeout(s.timer)
     if (s.exempt || s.active > 0) return
     s.timer = setTimeout(() => {
       if (s.exempt || s.active > 0 || ctx.state !== 'running') return
+      // Check again later
+      if (isMediaPlaying()) return arm(ctx, s)
       // Set before suspend() settles, so a start() in the meantime still resumes
       s.autoSuspended = true
       suspend.call(ctx).then(() => log(s, 'auto-suspended'), () => {})
