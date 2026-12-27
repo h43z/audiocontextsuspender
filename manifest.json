@@ -2,7 +2,7 @@
   "name": "AudioContext Suspender",
   "description": "Suspending AudioContext instances automatically",
   "manifest_version": 2,
-  "version": "1.5",
+  "version": "1.5.1",
   "content_scripts": [
     {
       "matches": [
